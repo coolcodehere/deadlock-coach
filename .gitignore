@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*_meta.json
+bench_*.json
+.deadlock_*.json
+*_review.md
+*_map.png
+compare_*.md
+benchmark_*.md
