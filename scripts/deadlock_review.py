@@ -45,7 +45,7 @@ OBJECTIVES = {0: "Patron (game end)", 1: "Guardian lane 1", 2: "Guardian lane 2"
 # ---------------------------------------------------------------- fetching ---
 def get_json(url, cache=None):
     if cache and Path(cache).exists():
-        return json.loads(Path(cache).read_text())
+        return json.loads(Path(cache).read_text(encoding="utf-8"))
     if requests is None:
         sys.exit("Install requests: pip install requests")
     hdr = {"User-Agent": "deadlock-review-script"}
@@ -64,7 +64,7 @@ def get_json(url, cache=None):
     r.raise_for_status()
     data = r.json()
     if cache:
-        Path(cache).write_text(json.dumps(data))
+        Path(cache).write_text(json.dumps(data), encoding="utf-8")
     return data
 
 
@@ -140,23 +140,30 @@ class Paths:
         self.by_slot = {p["player_slot"]: p for p in mp["paths"]}
 
     def series(self, slot):
+        """[(t, x, y, alive)] - cached. 'alive' comes from the path's alive flags if present,
+        otherwise from health (the API gives health in %, 0 = dead)."""
+        cache = self.__dict__.setdefault("_cache", {})
+        if slot in cache:
+            return cache[slot]
         p = self.by_slot.get(slot)
         if not p:
             return []
         xs, ys = p.get("x_pos", []), p.get("y_pos", [])
-        alive = p.get("alive") or [True] * len(xs)
+        hp = p.get("health") or []
+        alive = p.get("alive") or ([h > 0 for h in hp] if hp else [True] * len(xs))
         out = []
         for i, (qx, qy) in enumerate(zip(xs, ys)):
             x = p["x_min"] + qx / self.xres * (p["x_max"] - p["x_min"])
             y = p["y_min"] + qy / self.yres * (p["y_max"] - p["y_min"])
             out.append((i * self.interval, x, y, bool(alive[i]) if i < len(alive) else True))
+        cache[slot] = out
         return out
 
     def pos_at(self, slot, t):
         s = self.series(slot)
         if not s:
             return None
-        i = min(int(t / self.interval), len(s) - 1)
+        i = min(max(int(t / self.interval), 0), len(s) - 1)
         return s[i]
 
 
@@ -209,7 +216,57 @@ def snapshot_at(stats, minute):
     return best
 
 
-def build_report(meta, account_id, radius, heroes, items):
+def _interp(stats, key, t):
+    """Linear interpolation of a cumulative stat at time t (s); None past the last snapshot."""
+    pts = [(0, 0)] + [(s.get("time_stamp_s", 0), s.get(key, 0) or 0) for s in stats or []]
+    if t > pts[-1][0]:
+        return None
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            return v0 + (v1 - v0) * (t - t0) / max(t1 - t0, 1)
+    return None
+
+
+def _rate(p, a, b, key):
+    """Per-minute rate of a cumulative stat between a and b (b clipped to the last snapshot)."""
+    stats = p.get("stats") or []
+    if not stats:
+        return None
+    end = min(b, stats[-1].get("time_stamp_s", 0))
+    if end - a < 120:
+        return None
+    va, vb = _interp(stats, key, a), _interp(stats, key, end)
+    return None if va is None or vb is None else (vb - va) / ((end - a) / 60)
+
+
+def _benchmark(hero_id, badge, days=45):
+    """Whole-game percentiles for this hero in lobbies of the given badge range (cached)."""
+    lo, _, hi = str(badge).partition("-")
+    lo, hi = int(lo), int(hi or lo)
+    import time
+    since = int(time.time()) - days * 86400
+    since -= since % 86400  # stable cache key for the day
+    url = (f"{API}/v1/matches/metadata?hero_ids={hero_id}&min_average_badge={lo}&max_average_badge={hi}"
+           f"&min_unix_timestamp={since}&min_duration_s=900&include_info=true&include_player_info=true"
+           f"&include_player_final_stats=true&limit=1000&order_by=match_id&order_direction=desc")
+    data = get_json(url, f".bench_{hero_id}_{lo}-{hi}_{since}.json")
+    rows = []
+    for m in data:
+        for p in m.get("players", []):
+            fs = p.get("final_stats") or {}
+            if p.get("hero_id") != hero_id or fs.get("player_damage") is None:
+                continue
+            mins = m["duration_s"] / 60
+            rows.append(dict(dpm=fs["player_damage"] / mins,
+                             per1k=fs["player_damage"] / max(p.get("net_worth", 1), 1) * 1000,
+                             spm=p.get("net_worth", 0) / mins, dthpm=p.get("deaths", 0) / mins * 10))
+    return rows
+
+
+def build_report(meta, account_id, radius, heroes, items, badge=None):
+    import deadlock_events
+    import deadlock_macro
+
     mi = meta.get("match_info", meta)
     players = mi["players"]
     me = next((p for p in players if p.get("account_id") == account_id), None)
@@ -218,61 +275,185 @@ def build_report(meta, account_id, radius, heroes, items):
         sys.exit(f"Account {account_id} not in match. Players: {ids}")
 
     my_team = team_key(me["team"])
-    slot_info = {p["player_slot"]: p for p in players}
     hero = lambda p: name_of(heroes, p.get("hero_id"), "hero#")
     duration = mi.get("duration_s", 0)
+    mins = max(duration / 60, 1)
     won = team_key(mi.get("winning_team")) == my_team
-
     allies = [p for p in players if team_key(p["team"]) == my_team and p is not me]
     enemies = [p for p in players if team_key(p["team"]) != my_team]
     lane = me.get("assigned_lane")
     lane_mates = [a for a in allies if lane is not None and a.get("assigned_lane") == lane]
     lane_opps = [e for e in enemies if lane is not None and e.get("assigned_lane") == lane]
-    lane_opp = lane_opps[0] if lane_opps else None
+    paths = Paths(mi.get("match_paths"))
 
-    L = []
-    L.append(f"# Deadlock match {mi.get('match_id', '')} review packet")
-    L.append(f"- Player: account {account_id} on **{hero(me)}**  |  Result: **{'WIN' if won else 'LOSS'}**  |  Length: {mmss(duration)}")
-    L.append(f"- Final K/D/A: {me.get('kills')}/{me.get('deaths')}/{me.get('assists')}  |  "
-             f"Net worth: {me.get('net_worth')}  |  Last hits: {me.get('last_hits')}  |  Denies: {me.get('denies')}")
-    L.append(f"- Allies: {', '.join(hero(p) for p in allies)}")
-    L.append(f"- Enemies: {', '.join(hero(p) for p in enemies)}")
-    if lane_opps:
-        L.append(f"- Lane: you + {', '.join(hero(p) for p in lane_mates) or 'solo'} vs "
-                 f"**{', '.join(hero(p) for p in lane_opps)}** (lane {lane})")
+    ev = deadlock_events.MatchEvents(meta, account_id, heroes, radius)
+    D, K, F = ev.my_deaths(), ev.my_kills(), ev.teamfights()
+    ev_sections = ev.sections()
+    mac = deadlock_macro.Macro(ev)
+
+    def fin(p, k):
+        return ((p.get("stats") or [{}])[-1]).get(k, 0) or 0
+
+    L = [f"# Deadlock match {mi.get('match_id', '')} — {hero(me)}, {'WIN' if won else 'LOSS'}, {mmss(duration)}"]
+    L.append(f"Account {account_id}. Lane {lane}: you + {', '.join(hero(p) for p in lane_mates) or 'solo'} vs "
+             f"{', '.join(hero(p) for p in lane_opps) or '?'}.")
+    L.append(f"Allies: {', '.join(hero(p) for p in allies)}. Enemies: {', '.join(hero(p) for p in enemies)}.")
     for w in NAME_WARNINGS:
-        L.append(f"- NOTE: {w}")
+        L.append(f"NOTE: {w}")
+    L.append("\nSections: 0 Summary · 1 Laning · 2 Economy & farm · 3 Fighting · 4 Macro & map awareness · "
+             "5 Objectives · 6 Build · 7 Movement timeline. Maps: `_map.png` (your path, deaths, kills), "
+             "`_fights.png` (all heroes' positions at each teamfight and each of your deaths).")
 
-    # ---- souls / damage curve (at the API's actual snapshot times)
-    L.append("\n## Economy over time (API snapshots)")
-    L.append("| time | my souls | lane opps avg | team avg | enemy avg | K/D/A | hero dmg | dmg taken | lane CS | souls: lane/jungle/kills/objectives/urns+crates |")
-    L.append("|" + "---|" * 10)
-    def nw_at(p, t):
-        x = snapshot_at(p.get("stats"), t / 60)
-        return x.get("net_worth", 0) if x else 0
+    # ------------------------------------------------------------ 0. Summary
+    L.append("\n## 0. Summary")
+    metrics = [
+        ("Hero damage / min", lambda p: fin(p, "player_damage") / mins, True),
+        ("Damage per 1k souls", lambda p: fin(p, "player_damage") / max(p.get("net_worth", 1), 1) * 1000, True),
+        ("Souls / min", lambda p: (p.get("net_worth", 0) or 0) / mins, True),
+        ("Deaths", lambda p: p.get("deaths", 0), False),
+        ("Kills + assists", lambda p: (p.get("kills", 0) or 0) + (p.get("assists", 0) or 0), True),
+        ("Damage taken / min", lambda p: fin(p, "player_damage_taken") / mins, None),
+        ("Objective damage", lambda p: fin(p, "boss_damage"), True),
+        ("Healing", lambda p: fin(p, "player_healing"), None),
+    ]
+    L.append("| metric | you | rank on team (of 6) | rank in lobby (of 12) | team avg | enemy avg |")
+    L.append("|---|---|---|---|---|---|")
+    team6 = allies + [me]
+    for name, fn, higher in metrics:
+        v = fn(me)
+        if higher is None:
+            tr = lr = "-"
+        else:
+            better = (lambda x: x > v) if higher else (lambda x: x < v)
+            tr = 1 + sum(1 for p in team6 if p is not me and better(fn(p)))
+            lr = 1 + sum(1 for p in players if p is not me and better(fn(p)))
+        ta = sum(fn(p) for p in team6) / len(team6)
+        ea = sum(fn(p) for p in enemies) / max(len(enemies), 1)
+        L.append(f"| {name} | {v:,.0f} | {tr} | {lr} | {ta:,.0f} | {ea:,.0f} |")
+    hits, miss = fin(me, "shots_hit"), fin(me, "shots_missed")
+    acc = f"{hits / (hits + miss):.0%}" if hits + miss else "?"
+    verdicts = Counter(d["verdict"] for d in D)
+    mine_f = [f for f in F if f["in_fight"]]
+    L.append(f"\nK/D/A {me.get('kills')}/{me.get('deaths')}/{me.get('assists')} · accuracy {acc} · "
+             f"time dead {sum(d['timer'] for d in D) // 60}m{sum(d['timer'] for d in D) % 60:02d}s · "
+             f"deaths OK/CHECK/BAD {verdicts.get('ok', 0)}/{verdicts.get('check', 0)}/{verdicts.get('bad', 0)} · "
+             f"costly deaths (objective lost while dead) {sum(any(t.startswith('COSTLY') for t in d['tags']) for d in D)} · "
+             f"teamfights joined {len(mine_f)}/{len(F)}, won {sum(f['result'] == 'won' for f in mine_f)}")
+    if badge:
+        try:
+            rows = _benchmark(me.get("hero_id"), badge)
+            if rows:
+                L.append(f"\n**vs {hero(me)} players in lobbies with average badge {badge}** "
+                         f"({len(rows)} players, last 45 days): percentile (higher = better)")
+                mine_v = dict(dpm=fin(me, "player_damage") / mins,
+                              per1k=fin(me, "player_damage") / max(me.get("net_worth", 1), 1) * 1000,
+                              spm=(me.get("net_worth", 0) or 0) / mins, dthpm=(me.get("deaths", 0) or 0) / mins * 10)
+                for k, lbl, hi_good in (("dpm", "hero damage/min", True), ("per1k", "damage per 1k souls", True),
+                                        ("spm", "souls/min", True), ("dthpm", "deaths per 10 min", False)):
+                    vals = sorted(r[k] for r in rows)
+                    below = sum(1 for x in vals if x < mine_v[k]) / len(vals) * 100
+                    pct = below if hi_good else 100 - below
+                    med = vals[len(vals) // 2]
+                    fmt = (lambda x: f"{x:.1f}") if k == "dthpm" else (lambda x: f"{x:,.0f}")
+                    n = round(pct)
+                    suf = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+                    L.append(f"- {lbl}: you {fmt(mine_v[k])} vs median {fmt(med)} → {n}{suf} percentile")
+                if len(rows) < 60:
+                    L.append(f"- (small sample: only {len(rows)} players - widen --badge, e.g. 114-117)")
+        except Exception as e:  # noqa: BLE001
+            L.append(f"\n(benchmark unavailable: {str(e)[:120]})")
+
+    # ------------------------------------------------------------ 1. Laning
+    L.append("\n## 1. Laning (0–10 min)")
+    lane_people = [me] + lane_mates + lane_opps
+    hdr = ["time"] + [("you (" + hero(me) + ")") if p is me else hero(p) + (" (ally)" if p in lane_mates else " (enemy)")
+                      for p in lane_people] + ["your CS", "your dmg dealt / taken", "your K/D"]
+    L.append("Souls at each snapshot:")
+    L.append("| " + " | ".join(hdr) + " |")
+    L.append("|" + "---|" * len(hdr))
     for s_ in me.get("stats", []):
         t = s_.get("time_stamp_s", 0)
-        team_avg = sum(nw_at(p, t) for p in allies + [me]) / (len(allies) + 1)
-        enemy_avg = sum(nw_at(p, t) for p in enemies) / max(len(enemies), 1)
-        opp = f"{sum(nw_at(p, t) for p in lane_opps) / len(lane_opps):.0f}" if lane_opps else "-"
-        g = lambda *ks: sum(s_.get(k, 0) or 0 for k in ks)
-        src = (f"{g('gold_lane_creep', 'gold_lane_creep_orbs')}/{g('gold_neutral_creep', 'gold_neutral_creep_orbs')}/"
-               f"{g('gold_player', 'gold_player_orbs')}/{g('gold_boss', 'gold_boss_orb')}/{g('gold_treasure')}")
-        cs = f"{s_.get('creep_kills', '?')}/{s_.get('possible_creeps', '?')}"
-        L.append(f"| {mmss(t)} | {s_.get('net_worth', '?')} | {opp} | {team_avg:.0f} | {enemy_avg:.0f} | "
-                 f"{s_.get('kills', '?')}/{s_.get('deaths', '?')}/{s_.get('assists', '?')} | "
-                 f"{s_.get('player_damage', '?')} | {s_.get('player_damage_taken', '?')} | {cs} | {src} |")
-    last = (me.get("stats") or [{}])[-1]
-    hits, miss = last.get("shots_hit", 0) or 0, last.get("shots_missed", 0) or 0
-    if hits + miss:
-        L.append(f"\nFinal: accuracy {hits / (hits + miss):.0%}, damage taken {last.get('player_damage_taken', '?')}, "
-                 f"healing {last.get('player_healing', '?')}, objective dmg {last.get('boss_damage', '?')}, "
-                 f"souls lost to deaths {last.get('gold_death_loss', '?')}")
+        if t > 660:
+            break
+        cells = [mmss(t)]
+        for p in lane_people:
+            x = snapshot_at(p.get("stats"), t / 60) or {}
+            cells.append(f"{x.get('net_worth', 0):,}")
+        cells += [f"{s_.get('creep_kills', 0)}/{s_.get('possible_creeps', 0)}",
+                  f"{s_.get('player_damage', 0):,} / {s_.get('player_damage_taken', 0):,}",
+                  f"{s_.get('kills', 0)}/{s_.get('deaths', 0)}"]
+        L.append("| " + " | ".join(cells) + " |")
+    lane_d = [d for d in D if d["t"] < 600]
+    lane_k = [k for k in K if k["t"] < 600]
+    lk = ", ".join(mmss(k["t"]) + " " + k["victim"] for k in lane_k) or "none"
+    ld = ", ".join(mmss(d["t"]) + " to " + d["killer"] + " (" + d["verdict"] + ")" for d in lane_d) or "none"
+    L.append(f"\nLane kills: {lk}. Lane deaths: {ld}.")
+    if mac.ok:
+        L.append(mac.lane_md())
 
-    # ---- build order
-    L.append("\n## Build order (shop items)")
+    # ------------------------------------------------------------ 2. Economy
+    L.append("\n## 2. Economy & farm")
+    L.append("Souls per minute by phase (interpolated between snapshots):")
+    L.append("| phase | you | lane opponents avg | your team avg | enemy team avg | your lane creep / jungle souls per min |")
+    L.append("|---|---|---|---|---|---|")
+    for a, b, lbl in deadlock_macro.PHASES:
+        if a >= duration:
+            break
+        mine_r = _rate(me, a, b, "net_worth")
+        if mine_r is None:
+            continue
+        avg = lambda ps: (lambda v: sum(v) / len(v) if v else None)([x for x in (_rate(p, a, b, "net_worth") for p in ps) if x is not None])
+        opp, tm, en = avg(lane_opps), avg(allies + [me]), avg(enemies)
+        lc = (_rate(me, a, b, "gold_lane_creep") or 0) + (_rate(me, a, b, "gold_lane_creep_orbs") or 0)
+        jg = (_rate(me, a, b, "gold_neutral_creep") or 0) + (_rate(me, a, b, "gold_neutral_creep_orbs") or 0)
+        f0 = lambda x: "-" if x is None else f"{x:,.0f}"
+        L.append(f"| {lbl} | {f0(mine_r)} | {f0(opp)} | {f0(tm)} | {f0(en)} | {lc:,.0f} / {jg:,.0f} |")
+    L.append("\nSnapshot detail:")
+    L.append("| time | your souls | team avg | enemy avg | lane CS | souls from lane / jungle / kills / objectives / urns+crates |")
+    L.append("|---|---|---|---|---|---|")
+    for s_ in me.get("stats", []):
+        t = s_.get("time_stamp_s", 0)
+        nw = lambda p: (snapshot_at(p.get("stats"), t / 60) or {}).get("net_worth", 0)
+        g = lambda *ks: sum(s_.get(k, 0) or 0 for k in ks)
+        L.append(f"| {mmss(t)} | {s_.get('net_worth', 0):,} | {sum(nw(p) for p in team6) / 6:,.0f} | "
+                 f"{sum(nw(p) for p in enemies) / max(len(enemies), 1):,.0f} | "
+                 f"{s_.get('creep_kills', 0)}/{s_.get('possible_creeps', 0)} | "
+                 f"{g('gold_lane_creep', 'gold_lane_creep_orbs'):,} / {g('gold_neutral_creep', 'gold_neutral_creep_orbs'):,} / "
+                 f"{g('gold_player', 'gold_player_orbs'):,} / {g('gold_boss', 'gold_boss_orb'):,} / {g('gold_treasure'):,} |")
+    L.append(f"Souls lost to deaths: {fin(me, 'gold_death_loss'):,}.")
+
+    # ------------------------------------------------------------ 3. Fighting
+    L.append("\n## 3. Fighting")
+    L.append("Damage dealt to heroes per minute by phase: " + ", ".join(
+        f"{lbl} {(_rate(me, a, b, 'player_damage') or 0):,.0f} (team avg "
+        f"{sum((_rate(p, a, b, 'player_damage') or 0) for p in team6) / 6:,.0f})"
+        for a, b, lbl in deadlock_macro.PHASES if a < duration and _rate(me, a, b, "player_damage") is not None) + ".")
+    for key in ("deaths", "kills", "teamfights", "head-to-head"):
+        if key in ev_sections:
+            L.append(ev_sections[key])
+
+    # ------------------------------------------------------------ 4. Macro
+    L.append("\n## 4. Macro & map awareness")
+    if mac.ok:
+        L.append(mac.time_md())
+        L.append(mac.grouping_md())
+    else:
+        L.append("(no position data in this match)")
+
+    # ------------------------------------------------------------ 5. Objectives
+    L.append("\n## 5. Objectives")
+    L.append(f"Objective damage: you {fin(me, 'boss_damage'):,}; your team {sum(fin(p, 'boss_damage') for p in team6):,} "
+             f"vs enemy team {sum(fin(p, 'boss_damage') for p in enemies):,}.")
+    if mac.ok:
+        L.append(mac.objectives_md())
+    if "mid boss" in ev_sections:
+        L.append(ev_sections["mid boss"])
+
+    # ------------------------------------------------------------ 6. Build
+    L.append("\n## 6. Build")
     buys = sorted(me.get("items", []), key=lambda i: i.get("game_time_s", 0))
     ability_ups = []
+    spent = Counter()
     for it in buys:
         rec = items.get(it.get("item_id"), {})
         typ = rec.get("type")
@@ -283,46 +464,26 @@ def build_report(meta, account_id, radius, heroes, items):
             continue
         if typ not in (None, "upgrade"):
             continue
-        cost = rec.get("cost")
-        sold = it.get("sold_time_s")
-        line = f"- {mmss(it.get('game_time_s'))}  {nm}" + (f" ({cost})" if cost else "")
-        if sold:
-            line += f"  — sold {mmss(sold)}"
-        L.append(line)
+        cost, sold = rec.get("cost"), it.get("sold_time_s")
+        slot_t = rec.get("item_slot_type", "")
+        if not sold:
+            spent[slot_t] += cost or 0
+        L.append(f"- {mmss(it.get('game_time_s'))}  {nm}" + (f" ({slot_t}, {cost})" if cost else "") +
+                 (f"  — sold {mmss(sold)}" if sold else ""))
+    if spent:
+        tot = sum(spent.values()) or 1
+        L.append("\nFinal build souls by color: " + ", ".join(f"{k} {100 * v / tot:.0f}%" for k, v in spent.most_common()))
     if ability_ups:
         L.append("\n**Ability points:** " + ", ".join(ability_ups))
 
-    # ---- positions / zones
-    paths = Paths(mi.get("match_paths"))
-    zoner = None
-    if paths.ok:
-        my_series = paths.series(me["player_slot"])
-        # Bases: average spawn position of each team (first path sample)
-        def spawn(team):
-            pts = [paths.series(p["player_slot"])[0] for p in players
-                   if team_key(p["team"]) == team and paths.series(p["player_slot"])]
-            return (sum(p[1] for p in pts) / len(pts), sum(p[2] for p in pts) / len(pts))
-        enemy_team = team_key(enemies[0]["team"]) if enemies else None
-        own_base, enemy_base = spawn(my_team), spawn(enemy_team)
-        if own_base != enemy_base:
-            zoner = Zoner(own_base, enemy_base)
-
-    # ---- deaths / kills / teamfights (see deadlock_events.py)
-    try:
-        import deadlock_events
-        ev_md, *_ = deadlock_events.MatchEvents(meta, account_id, heroes, radius).markdown()
-        L.append(ev_md)
-    except Exception as e:  # noqa: BLE001
-        L.append(f"\n## Deaths\n(event analysis failed: {e})")
-
-    # ---- movement timeline
+    # ------------------------------------------------------------ 7. Movement
+    zoner = ev.zoner
+    L.append("\n## 7. Movement timeline (dominant zone per 30s, merged)")
     if paths.ok and zoner:
-        L.append("\n## Movement timeline (dominant zone per 30s, merged)")
-        L.append(f"(zones are relative to YOUR base; 'nearby' radius {radius} units)")
+        L.append("(zones are relative to YOUR base)")
         buckets = {}
-        for t, x, y, alive in my_series:
-            b = int(t // 30)
-            buckets.setdefault(b, []).append("DEAD" if not alive else zoner.label(x, y))
+        for t, x, y, alive in paths.series(me["player_slot"]):
+            buckets.setdefault(int(t // 30), []).append("DEAD" if not alive else zoner.label(x, y))
         merged = []
         for b in sorted(buckets):
             z = Counter(buckets[b]).most_common(1)[0][0]
@@ -330,27 +491,13 @@ def build_report(meta, account_id, radius, heroes, items):
                 merged[-1][1] = b
             else:
                 merged.append([b, b, z])
-        for start, end, z in merged:
-            L.append(f"- {mmss(start * 30)}–{mmss((end + 1) * 30)}: {z}")
+        L.append("; ".join(f"{mmss(a * 30)}–{mmss((b + 1) * 30)} {z}" for a, b, z in merged))
     else:
-        L.append("\n## Movement timeline\n(no position data in this match's metadata)")
+        L.append("(no position data)")
 
-    # ---- objectives
-    objs = mi.get("objectives") or []
-    if objs:
-        L.append("\n## Objectives destroyed")
-        for o in sorted(objs, key=lambda o: o.get("destroyed_time_s") or 1e9):
-            ts = o.get("destroyed_time_s")
-            if not ts:
-                continue
-            side = "ours" if team_key(o.get("team")) == my_team else "theirs"
-            oname = OBJECTIVES.get(o.get("team_objective_id"), o.get("team_objective", o.get("team_objective_id")))
-            L.append(f"- {mmss(ts)} {oname} ({'we lost it' if side == 'ours' else 'we took it'})")
-
-    L.append("\n---\nPrompt idea: *\"Here's a Deadlock match packet. Review my laning, rotations, "
-             "deaths, and build timing. Point out the 3 highest-impact mistakes and what I should "
-             "have done instead.\"* Attach the map image too.")
-    return "\n".join(L), me, paths, zoner, players, my_team
+    L.append("\n---\nPrompt idea: *\"Here's a Deadlock match packet. Using each section, tell me what decided this "
+             "game, my 3 highest-impact mistakes, and one habit to practice.\"* Attach both map images.")
+    return "\n".join(L), me, paths, zoner, players, my_team, ev, D, K, F
 
 
 # --------------------------------------------------------------------- map ---
@@ -429,6 +576,92 @@ def draw_map(out_png, me, paths, players, my_team, heroes):
     return True
 
 
+def draw_fights(out_png, ev, D, F, heroes, max_panels=15, alone=None):
+    """Grid of snapshots: positions of all 12 heroes just before key moments - teamfights,
+    your deaths (not already inside a teamfight) and stretches where you were alone while
+    the enemy grouped. If there are too many, the most important are kept (bad deaths,
+    lost fights, alone-while-grouped first), shown in time order.
+    Allies blue, enemies red, you gold star."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return False
+    paths = ev.paths
+    if not paths.ok:
+        return False
+    cands = []  # (priority, time, title)
+    for f in F:
+        pr = 3 if (f["result"] == "lost" and f["in_fight"]) or f["you_first"] else 2 if f["in_fight"] else 1
+        cands.append((pr, f["t0"], f"teamfight {mmss(f['t0'])}: {f['result']} {f['enemy_dead']}-{f['ally_dead']}"
+                      + (" (you died first)" if f["you_first"] else "") + ("" if f["in_fight"] else " (you not in it)")))
+    fight_ts = [f["t0"] for f in F]
+    for d in D:
+        if not any(abs(d["t"] - ft) < 20 for ft in fight_ts):
+            pr = {"bad": 3, "check": 2}.get(d["verdict"], 1)
+            cands.append((pr, d["t"] - 5, f"your death {mmss(d['t'])} [{d['verdict']}] to {d['killer']}"))
+    for w in alone or []:
+        a = w["start"] * paths.interval
+        cands.append((3, a + 5, f"alone while {w['enemy']} enemies grouped {mmss(a)}"))
+    if not cands:
+        return False
+    keep = sorted(cands, key=lambda c: (-c[0], c[1]))[:max_panels]
+    events = sorted((c[1], c[2]) for c in keep)
+    # map outline from everyone's positions
+    bg_x, bg_y = [], []
+    for p in ev.P:
+        for i, (_, x, y, a) in enumerate(paths.series(p["player_slot"])):
+            if a and i % 7 == 0:
+                bg_x.append(x)
+                bg_y.append(y)
+    cols = 3 if len(events) > 4 else 2 if len(events) > 1 else 1
+    rows = math.ceil(len(events) / cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(5.2 * cols, 5.2 * rows), dpi=90, squeeze=False)
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, (t, title) in zip(axes.flat, events):
+        ax.axis("on")
+        ax.scatter(bg_x, bg_y, s=1, c="#dddddd", zorder=0)
+        snap = max(t - 3, 0)
+        for p in ev.P:
+            s = p["player_slot"]
+            q = paths.pos_at(s, snap)
+            if not q or not q[3]:
+                continue
+            name = dr_short(dr_name(heroes, p))
+            if s == ev.slot:
+                ax.scatter([q[1]], [q[2]], marker="*", s=320, c="gold", edgecolors="black", zorder=4)
+                ax.annotate("YOU", (q[1], q[2]), xytext=(6, 6), textcoords="offset points", fontsize=8, weight="bold")
+                continue
+            ally = ev.team_of[s] == ev.team
+            ax.scatter([q[1]], [q[2]], s=90, c="#2f6fdb" if ally else "#d9363e", edgecolors="white", zorder=3)
+            ax.annotate(name, (q[1], q[2]), xytext=(5, -9), textcoords="offset points", fontsize=7,
+                        color="#1d3f7a" if ally else "#8a1c21")
+        dead_a = sum(1 for p in ev.P if ev.team_of[p["player_slot"]] == ev.team
+                     and not (paths.pos_at(p["player_slot"], snap) or (0, 0, 0, True))[3])
+        dead_e = sum(1 for p in ev.P if ev.team_of[p["player_slot"]] != ev.team
+                     and not (paths.pos_at(p["player_slot"], snap) or (0, 0, 0, True))[3])
+        ax.set_title(f"{title}\nsnapshot {mmss(snap)} · dead: {dead_a} ally / {dead_e} enemy", fontsize=9)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_aspect("equal")
+    fig.suptitle("Where everyone was just before key moments (blue = your team, red = enemies, star = you)",
+                 fontsize=12)
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    fig.savefig(out_png)
+    plt.close(fig)
+    return True
+
+
+def dr_name(heroes, p):
+    return name_of(heroes, p.get("hero_id"), "hero#")
+
+
+def dr_short(n):
+    return n if len(n) <= 9 else n[:8] + "."
+
+
 # -------------------------------------------------------------------- main ---
 def parse_target(args):
     if args.match and "statlocker" in args.match:
@@ -448,6 +681,8 @@ def main():
     ap.add_argument("--file", help="use a saved metadata JSON")
     ap.add_argument("--radius", type=float, default=2500)
     ap.add_argument("--dump-keys", action="store_true")
+    ap.add_argument("--badge", help="compare with this hero at a rank, e.g. 115-116 (badge = tier*10 + subrank; "
+                                    "Eternus 6 = 116). Downloads ~1000 games' summary stats once, then cached.")
     args = ap.parse_args()
 
     match_id, account_id = parse_target(args)
@@ -458,13 +693,24 @@ def main():
         return
 
     heroes, items = load_lookup("heroes"), load_lookup("items")
-    report, me, paths, zoner, players, my_team = build_report(meta, account_id, args.radius, heroes, items)
+    report, me, paths, zoner, players, my_team, ev, D, K, F = build_report(
+        meta, account_id, args.radius, heroes, items, badge=args.badge)
     md = Path(f"{match_id}_review.md")
-    md.write_text(report)
+    md.write_text(report, encoding="utf-8")
     print(f"Wrote {md}")
     png = Path(f"{match_id}_map.png")
     if draw_map(png, me, paths, players, my_team, heroes):
         print(f"Wrote {png}")
+    fpng = Path(f"{match_id}_fights.png")
+    alone = None
+    try:
+        import deadlock_macro
+        mac = deadlock_macro.Macro(ev)
+        alone = mac.grouping()[1] if mac.ok else None
+    except Exception:  # noqa: BLE001
+        pass
+    if draw_fights(fpng, ev, D, F, heroes, alone=alone):
+        print(f"Wrote {fpng}")
 
 
 if __name__ == "__main__":

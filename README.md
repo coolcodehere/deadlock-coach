@@ -28,12 +28,16 @@ Python 3.10+:
 ```
 pip install requests matplotlib
 cd scripts
-python deadlock_review.py https://statlocker.gg/profile/<ACCOUNT>/matches/<MATCH>
+python deadlock_review.py https://statlocker.gg/profile/<ACCOUNT>/matches/<MATCH> [--badge 115-116]
 python deadlock_compare.py <ACCOUNT> <match or link> <match or link> ...
 python deadlock_benchmark.py <ACCOUNT> --badge 115-116 --hero Shiv
 ```
 
 Badge = tier × 10 + subrank (Eternus 6 = 116, Emissary 6 = 66). Upload the generated `.md` and
 `.png` files to Claude for feedback.
+
+The single-match report is split into sections: Summary, Laning, Economy & farm, Fighting,
+Macro & map awareness, Objectives, Build and Movement. `<match>_fights.png` shows where all 12 heroes
+were just before each teamfight and each of your deaths.
 
 Data comes from the free community Deadlock API (deadlock-api.com). It isn't affiliated with Valve.

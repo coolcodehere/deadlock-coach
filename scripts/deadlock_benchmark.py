@@ -284,7 +284,7 @@ def main():
     L.append("\nNotes: damage = damage to enemy heroes. Benchmark lobbies are a different skill level; "
              "differences in game length shift per-minute numbers (longer games -> higher).")
     out = Path(f"benchmark_{a.account}_{hero.replace(' ', '_')}.md")
-    out.write_text("\n".join(L))
+    out.write_text("\n".join(L), encoding="utf-8")
     print(f"Wrote {out}")
 
 

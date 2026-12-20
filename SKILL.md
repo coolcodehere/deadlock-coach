@@ -11,7 +11,8 @@ statlocker.gg / tracker link, a match ID, or their account ID, or ask "what am I
 
 The three scripts in `scripts/` pull data from the free community Deadlock API
 (https://api.deadlock-api.com) and turn it into compact Markdown you can reason over.
-Keep all scripts in the same folder: they import `deadlock_review.py` and `deadlock_events.py`.
+Keep all scripts in the same folder: they import `deadlock_review.py`, `deadlock_events.py`
+and `deadlock_macro.py`.
 
 ## Setup
 
@@ -39,10 +40,11 @@ Keep all scripts in the same folder: they import `deadlock_review.py` and `deadl
 
 | Script | Use for | Output |
 |---|---|---|
-| `deadlock_review.py MATCH_OR_STATLOCKER_URL [ACCOUNT_ID]` | One match in depth | `<match>_review.md`, `<match>_map.png` |
+| `deadlock_review.py MATCH_OR_STATLOCKER_URL [ACCOUNT_ID] [--badge 115-116]` | One match in depth, split into sections (see below); `--badge` adds percentiles vs the same hero at that rank | `<match>_review.md`, `<match>_map.png`, `<match>_fights.png` |
 | `deadlock_compare.py ACCOUNT_ID ID_OR_URL ...` | Patterns across several games | `compare_<account>.md` (+ a review per game) |
 | `deadlock_benchmark.py ACCOUNT_ID --badge 115-116 [--hero Shiv]` | "What's good at my rank?" / player vs same-hero players at a rank | `benchmark_<account>_<hero>.md` |
 | `deadlock_events.py` | (module, no CLI) deaths / kills / teamfights analysis used by review and compare | sections in the reports |
+| `deadlock_macro.py` | (module, no CLI) time breakdown, grouping, alone-while-enemy-grouped, objective presence, lane opponents leaving lane | sections in the review |
 
 Notes:
 - A statlocker URL contains both IDs, so `deadlock_review.py <url>` is enough.
@@ -50,7 +52,37 @@ Notes:
 - `deadlock_benchmark.py` with no `--match-ids` uses the player's most recent games on that hero.
   High-rank lobbies are rare: if it warns about few games, widen `--badge` (e.g. 114-116) or `--days`.
 - `--dump-keys` on `deadlock_review.py` prints the raw JSON layout if the API schema seems to have changed.
-- Look at the map PNG yourself (Read it) — path colored by time, red X = deaths (numbered), green stars = kills.
+- Look at both PNGs yourself (Read them):
+  - `_map.png`: the player's path colored by time, red X = deaths (numbered), green stars = kills.
+  - `_fights.png`: one panel per key moment (teamfights, deaths outside fights, stretches where the
+    player was alone while the enemy grouped), showing all 12 heroes' positions just before it
+    (blue = team, red = enemies, gold star = player). If there are more than 15, the most important
+    are kept. Use these to check positioning claims before making them.
+
+## Single-match report layout (`<match>_review.md`)
+
+0. **Summary** - key numbers with rank on team (of 6) and in the lobby (of 12), death verdicts,
+   teamfights; with `--badge`, percentiles vs the same hero at that rank.
+1. **Laning (0-10 min)** - souls of you, lane partner and both lane opponents per snapshot, CS,
+   damage dealt/taken, lane kills/deaths, and when each lane opponent left lane (dead / base / roam)
+   with what the player did meanwhile.
+2. **Economy & farm** - souls/min per phase (0-10, 10-20, 20-30, 30+) vs lane opponents, team and
+   enemy team; lane-creep vs jungle income; snapshot table with soul sources.
+3. **Fighting** - hero damage per phase vs team, deaths (classified), kills, teamfights, head-to-head.
+4. **Macro & map awareness** - time breakdown per phase (fighting heroes / lane & objectives /
+   jungle / moving / idle / in base / dead) for the player vs team vs lobby; grouping (time with a
+   teammate, size of each team's biggest group); stretches alone while 4+ enemies were grouped
+   elsewhere, with what happened meanwhile.
+5. **Objectives** - objective damage, where the player was when each objective fell (approximate
+   location from who was hitting it), Mid Boss.
+6. **Build** - items with color and cost, souls by color, ability order.
+7. **Movement timeline** - dominant zone per 30s.
+
+Where the macro data comes from: the API's per-second paths include position, `health` (% - 0 means
+dead), `combat_type` (0 out of combat, 1 fighting heroes, 2 enemy NPCs = troopers/objectives,
+3 neutrals = jungle) and `move_type` (6 = zipline). These are Valve's own flags, so the time
+breakdown is reliable; "idle" (out of combat, <60 units/s, outside base) and objective locations are
+heuristics.
 
 ## What the event sections contain
 
@@ -94,6 +126,9 @@ Notes:
 - **Don't blame the build without evidence.** Check the benchmark's "souls by item color" and
   common items first. In practice, low damage was more often about time spent away from fights
   than about items.
+- **For macro questions,** start with section 4: high "moving"/"idle" with low "lane & objectives" +
+  "jungle" in 10-20 means slow farming; "alone while the enemy was grouped" with objectives lost
+  meanwhile is the clearest macro mistake; check the matching panel in `_fights.png`.
 - **Most useful signals so far:**
   - hero damage per 1k souls (converts farm into fight impact; fairer than damage/min alone)
   - phase damage/min (0–20, 20–35, 35+) vs same-hero benchmark

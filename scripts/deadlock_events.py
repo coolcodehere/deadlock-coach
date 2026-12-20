@@ -105,6 +105,8 @@ class MatchEvents:
         return best
 
     def souls_rank(self, t):
+        if not dr.snapshot_at(self.me.get("stats"), t / 60):
+            return None, None  # before the first stats snapshot
         nw = {p["player_slot"]: (dr.snapshot_at(p.get("stats"), t / 60) or {}).get("net_worth", 0) for p in self.P}
         mine = nw[self.slot]
         return 1 + sum(1 for v in nw.values() if v > mine), mine
@@ -304,7 +306,10 @@ class MatchEvents:
                 s += f", **lost {', '.join(w['lost'])}**"
             if w["boss"]:
                 s += ", Mid Boss claimed (see Mid Boss section)"
-            s += f". You were #{d['souls_rank']}/12 in souls ({d['souls']:,})."
+            if d["souls_rank"]:
+                s += f". You were #{d['souls_rank']}/12 in souls ({d['souls']:,})."
+            else:
+                s += "."
             L.append(s)
 
         L.append("\n## Kills")
@@ -317,8 +322,10 @@ class MatchEvents:
             L.append(f"{len(K)} kills: " + ", ".join(f"{k} {v}" for k, v in kinds.items()) +
                      " (pick = victim had no teammate near; fight = 2+ players near on a side).")
         for k in K:
-            s = (f"- **{mm(k['t'])}** {k['victim']} [{k['kind']}] at {k['where']}; "
-                 f"their souls {k['victim_souls']:,} vs yours {k['my_souls']:,}; they were dead {k['victim_timer']}s")
+            s = f"- **{mm(k['t'])}** {k['victim']} [{k['kind']}] at {k['where']}; "
+            if k["my_souls"]:
+                s += f"their souls {k['victim_souls']:,} vs yours {k['my_souls']:,}; "
+            s += f"they were dead {k['victim_timer']}s"
             if k["posthumous"]:
                 s += "; landed after your death (DoT/bleed)"
             if k["followup_won"]:
@@ -370,3 +377,17 @@ class MatchEvents:
         names = sorted(set(killed_by) | set(killed), key=lambda n: -(killed_by.get(n, 0) + killed.get(n, 0)))
         L.append(", ".join(f"{n}: you killed {killed.get(n, 0)}, killed you {killed_by.get(n, 0)}" for n in names) or "-")
         return "\n".join(L), D, K, F
+
+    # ------------------------------------------------------------ sections
+    def sections(self):
+        """The markdown split into {'deaths', 'kills', 'teamfights', 'mid boss', 'head-to-head'},
+        each starting with a level-3 heading so it can sit inside a larger report section."""
+        text = self.markdown()[0]
+        out = {}
+        for chunk in text.split("\n## ")[1:]:
+            title, _, body = chunk.partition("\n")
+            key = title.lower()
+            for k in ("deaths", "kills", "teamfights", "mid boss", "head-to-head"):
+                if key.startswith(k):
+                    out[k] = f"\n### {title}\n{body}"
+        return out

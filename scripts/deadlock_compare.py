@@ -30,7 +30,7 @@ def match_ids(args):
     out = []
     for a in args:
         if Path(a).is_file():
-            out += match_ids([l.strip() for l in Path(a).read_text().splitlines() if l.strip()])
+            out += match_ids([l.strip() for l in Path(a).read_text(encoding="utf-8").splitlines() if l.strip()])
             continue
         m = re.search(r"matches/(\d+)", a) or re.fullmatch(r"(\d+)", a.strip())
         if m:
@@ -255,7 +255,7 @@ def write_compare(games, account_id):
     L.append("\n---\nPrompt idea: *\"These are my last few Deadlock games. What patterns repeat across them, "
              "which one costs me the most games, and what's one concrete habit to fix first?\"*")
     out = Path(f"compare_{account_id}.md")
-    out.write_text("\n".join(L))
+    out.write_text("\n".join(L), encoding="utf-8")
     return out
 
 
@@ -281,8 +281,8 @@ def main():
             continue
         games.append(g)
         try:  # also write the full single-match packet + map
-            report, me, paths, _, players, my_team = dr.build_report(meta, account_id, radius, heroes, items)
-            Path(f"{mid}_review.md").write_text(report)
+            report, me, paths, _, players, my_team = dr.build_report(meta, account_id, radius, heroes, items)[:6]
+            Path(f"{mid}_review.md").write_text(report, encoding="utf-8")
             dr.draw_map(Path(f"{mid}_map.png"), me, paths, players, my_team, heroes)
         except Exception as e:  # noqa: BLE001
             print(f"[warn] single-match packet failed for {mid}: {e}", file=sys.stderr)
